@@ -1,12 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 
 	garage "git.deuxfleurs.fr/garage-sdk/garage-admin-sdk-golang"
@@ -124,62 +122,41 @@ type updateClusterLayoutRequest struct {
 // This works around the Garage v2.2 oneOf validation issue where the server
 // expects the "remove" field even for add/update operations.
 func updateClusterLayoutRaw(ctx context.Context, client *GarageClient, roles []nodeRoleChange) (*clusterLayoutResponse, error) {
-	return clusterLayoutRaw(ctx, client, http.MethodPost, "UpdateClusterLayout", updateClusterLayoutRequest{Roles: roles})
+	var layout clusterLayoutResponse
+	if err := client.adminJSON(ctx, http.MethodPost, "UpdateClusterLayout", updateClusterLayoutRequest{Roles: roles}, &layout); err != nil {
+		return nil, err
+	}
+	return &layout, nil
 }
 
 // getClusterLayoutRaw gets the cluster layout using raw JSON.
 func getClusterLayoutRaw(ctx context.Context, client *GarageClient) (*clusterLayoutResponse, error) {
-	return clusterLayoutRaw(ctx, client, http.MethodGet, "GetClusterLayout", nil)
+	var layout clusterLayoutResponse
+	if err := client.adminJSON(ctx, http.MethodGet, "GetClusterLayout", nil, &layout); err != nil {
+		return nil, err
+	}
+	return &layout, nil
 }
 
-// clusterLayoutRaw sends a request with the JSON of reqBody, if not nil, to
-// an endpoint that returns the cluster layout.
-func clusterLayoutRaw(ctx context.Context, client *GarageClient, method, endpoint string, reqBody interface{}) (*clusterLayoutResponse, error) {
-	var reqReader io.Reader
-	if reqBody != nil {
-		jsonData, err := json.Marshal(reqBody)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal request: %w", err)
-		}
-		reqReader = bytes.NewReader(jsonData)
+// ApplyClusterLayout can include computation statistics unknown to the SDK.
+// Only the new layout version is needed to confirm the apply.
+func applyClusterLayoutRaw(ctx context.Context, client *GarageClient, version int64) error {
+	var result struct {
+		Layout struct {
+			Version *int64 `json:"version"`
+		} `json:"layout"`
 	}
-
-	url := fmt.Sprintf("%s://%s/v2/%s", client.Scheme, client.Host, endpoint)
-	req, err := http.NewRequestWithContext(ctx, method, url, reqReader)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
+	req := garage.NewApplyClusterLayoutRequest(version)
+	if err := client.adminJSON(ctx, http.MethodPost, "ApplyClusterLayout", req, &result); err != nil {
+		return err
 	}
-	if reqBody != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if result.Layout.Version == nil {
+		return fmt.Errorf("missing layout.version in ApplyClusterLayout response")
 	}
-	req.Header.Set("Authorization", "Bearer "+client.Token)
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %w", err)
+	if *result.Layout.Version != version {
+		return fmt.Errorf("applied layout version %d, expected %d", *result.Layout.Version, version)
 	}
-	defer func() {
-		if resp.Body != nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-		}
-	}()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read response: %w", err)
-	}
-
-	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("API error (status %d): %s", resp.StatusCode, string(body))
-	}
-
-	var layout clusterLayoutResponse
-	if err := json.Unmarshal(body, &layout); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
-	}
-
-	return &layout, nil
+	return nil
 }
 
 // buildNodeRoles converts terraform schema roles to nodeRoleChange slice. A
@@ -300,8 +277,9 @@ func resourceGarageClusterLayoutCreate(ctx context.Context, d *schema.ResourceDa
 //
 // It refuses to apply a new version when the layout already has staged
 // changes, because the apply would also apply these changes. It does not
-// refuse when no role must change, because then it applies nothing. If the
-// apply fails, it reverts the changes that it staged.
+// refuse when no role must change, because then it applies nothing. It
+// reverts only when Garage rejects the apply. If the outcome is uncertain,
+// a revert could erase changes staged by someone else after a successful apply.
 func applyClusterLayoutRoles(ctx context.Context, client *GarageClient, desired []nodeRoleChange, removed []string) (int64, error) {
 	layout, err := getClusterLayoutRaw(ctx, client)
 	if err != nil {
@@ -339,13 +317,12 @@ func applyClusterLayoutRoles(ctx context.Context, client *GarageClient, desired 
 
 	// Apply the layout changes - version must be current + 1
 	version := layout.Version + 1
-	applyReq := garage.NewApplyClusterLayoutRequest(version)
-	_, resp, err := client.Client.ClusterLayoutAPI.ApplyClusterLayout(client.WithAuth(ctx)).ApplyClusterLayoutRequest(*applyReq).Execute()
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
-	}
-	if err != nil {
-		err = fmt.Errorf("failed to apply cluster layout: %w", garageAPIError(err))
+	if err := applyClusterLayoutRaw(ctx, client, version); err != nil {
+		var rejected *adminStatusError
+		if !errors.As(err, &rejected) {
+			return 0, fmt.Errorf("could not confirm cluster layout version %d; check the current layout and staged changes before retrying: %w", version, err)
+		}
+		err = fmt.Errorf("failed to apply cluster layout: %w", err)
 		_, resp, revertErr := client.Client.ClusterLayoutAPI.RevertClusterLayout(client.WithAuth(ctx)).Execute()
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()

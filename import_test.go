@@ -110,6 +110,93 @@ func TestKeyImportSecretMissing(t *testing.T) {
 	}
 }
 
+const noBucketGrants = `{"read": false, "write": false, "owner": false}`
+
+func testBucketKeyClient(t *testing.T, permissions string, bucketExists bool) *GarageClient {
+	t.Helper()
+	keyInfo := `{
+		"accessKeyId": "GK1", "expired": false, "name": "k", "permissions": {},
+		"buckets": [
+			{"id": "other", "globalAliases": [], "localAliases": [], "permissions": {"read": true}},
+			{"id": "bucket-id", "globalAliases": ["my-bucket"], "localAliases": ["local"], "permissions": ` + permissions + `}
+		]
+	}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v2/GetKeyInfo":
+			_, _ = w.Write([]byte(keyInfo))
+		case "/v2/GetBucketInfo":
+			if !bucketExists {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write([]byte(testBucketInfo))
+		default:
+			t.Errorf("unexpected request: %s", r.URL)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return testImportClient(t, srv)
+}
+
+func TestBucketKeyImportRequiresGrant(t *testing.T) {
+	r := resourceGarageBucketKey()
+	err := testImport(r, testBucketKeyClient(t, noBucketGrants, true), "my-bucket/GK1")
+	if err == nil || !strings.Contains(err.Error(), "has no permissions") {
+		t.Errorf("alias-only import error = %v, want no permissions", err)
+	}
+
+	for _, grant := range []string{"read", "write", "owner"} {
+		t.Run(grant, func(t *testing.T) {
+			client := testBucketKeyClient(t, `{"`+grant+`": true}`, true)
+			d := r.TestResourceData()
+			d.SetId("my-bucket/GK1")
+			if _, err := r.Importer.StateContext(context.Background(), d, client); err != nil {
+				t.Fatalf("import failed: %v", err)
+			}
+			if diags := r.ReadContext(context.Background(), d, client); diags.HasError() {
+				t.Fatalf("refresh failed: %v", diags)
+			}
+			if d.Id() != "bucket-id/GK1" || d.Get(grant) != true {
+				t.Errorf("ID = %q, %s = %v, want bucket-id/GK1 and true", d.Id(), grant, d.Get(grant))
+			}
+		})
+	}
+}
+
+func TestBucketKeyRefreshLocalAliasOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		hadRead      bool
+		bucketExists bool
+		wantID       string
+	}{
+		{name: "revoked", hadRead: true, bucketExists: true},
+		{name: "managed without grants", bucketExists: true, wantID: "bucket-id/GK1"},
+		{name: "bucket deleted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := testBucketKeyClient(t, noBucketGrants, tc.bucketExists)
+			r := resourceGarageBucketKey()
+			d := r.TestResourceData()
+			d.SetId("bucket-id/GK1")
+			for k, v := range map[string]interface{}{"bucket_id": "bucket-id", "access_key_id": "GK1", "read": tc.hadRead} {
+				if err := d.Set(k, v); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if diags := r.ReadContext(context.Background(), d, client); diags.HasError() {
+				t.Fatalf("refresh failed: %v", diags)
+			}
+			if d.Id() != tc.wantID {
+				t.Errorf("ID = %q, want %q", d.Id(), tc.wantID)
+			}
+		})
+	}
+}
+
 // The read keeps only the alias that is in the state, so the importer must
 // write the alias that the import ID selects. A bucket ID must not become an
 // alias.

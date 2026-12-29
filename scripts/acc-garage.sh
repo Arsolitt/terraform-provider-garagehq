@@ -7,7 +7,7 @@
 # GARAGE_TOKEN. Stop Garage with `scripts/acc-garage.sh stop`.
 set -euo pipefail
 
-GARAGE_IMAGE="${GARAGE_IMAGE:-dxflrs/garage:v2.3.0}"
+GARAGE_IMAGE="${GARAGE_IMAGE:-dxflrs/garage:v2.6.0@sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013}"
 GARAGE_TOKEN="${GARAGE_TOKEN:-acceptance-test-token}"
 GARAGE_DIR="${GARAGE_DIR:-${TMPDIR:-/tmp}/garage-acc}"
 CONTAINER=garage-acc

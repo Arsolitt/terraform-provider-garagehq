@@ -1,9 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -106,6 +110,76 @@ func TestValidateRoleIDs(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("got error %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestApplyClusterLayoutRoles(t *testing.T) {
+	const current = `{"version":4,"roles":[],"parameters":{"zoneRedundancy":"maximum"},"partitionSize":0,"stagedRoleChanges":[]}`
+	const applied = `{"version":5,"roles":[{"id":"node","zone":"dc1","tags":[]}],"parameters":{"zoneRedundancy":"maximum"},"partitionSize":0,"stagedRoleChanges":[]}`
+	for _, tc := range []struct {
+		name    string
+		status  int
+		reply   string
+		wantErr string
+	}{
+		{"with statistics", http.StatusOK, `{"message":[],"layout":` + applied + `,"statistics":{"replicationFactor":1,"zones":[]}}`, ""},
+		{"without statistics", http.StatusOK, `{"message":[],"layout":` + applied + `}`, ""},
+		{"rejected", http.StatusBadRequest, `{"message":"invalid capacity"}`, "invalid capacity"},
+		{"missing version", http.StatusOK, `{"message":[],"layout":{}}`, "layout.version"},
+		{"wrong version", http.StatusOK, `{"message":[],"layout":{"version":4}}`, "expected 5"},
+		{"malformed response", http.StatusOK, `{"layout":`, "could not confirm"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var calls []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				calls = append(calls, r.Method+" "+r.URL.Path)
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/v2/GetClusterLayout", "/v2/RevertClusterLayout":
+					_, _ = w.Write([]byte(current))
+				case "/v2/UpdateClusterLayout":
+					_, _ = w.Write([]byte(`{"version":4,"stagedRoleChanges":[{"id":"node","zone":"dc1","tags":[]}]}`))
+				case "/v2/ApplyClusterLayout":
+					var req struct {
+						Version int64 `json:"version"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Version != 5 {
+						t.Errorf("apply version = %d, want 5 (decode error: %v)", req.Version, err)
+					}
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.reply))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			client, err := NewGarageClient("http", strings.TrimPrefix(srv.URL, "http://"), "test-token")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			desired := []nodeRoleChange{{Id: "node", Zone: "dc1"}}
+			version, err := applyClusterLayoutRoles(context.Background(), client, desired, nil)
+			want := []string{"GET /v2/GetClusterLayout", "POST /v2/UpdateClusterLayout", "POST /v2/ApplyClusterLayout"}
+			if tc.status == http.StatusBadRequest {
+				want = append(want, "POST /v2/RevertClusterLayout")
+			}
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("got %v, want error containing %q", err, tc.wantErr)
+				}
+			} else if err != nil || version != 5 {
+				t.Errorf("got version %d, error %v; want version 5 and no error", version, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !reflect.DeepEqual(calls, want) {
+				t.Errorf("got calls %v, want %v", calls, want)
 			}
 		})
 	}

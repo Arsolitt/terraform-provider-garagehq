@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 
 	garage "git.deuxfleurs.fr/garage-sdk/garage-admin-sdk-golang"
@@ -83,6 +82,17 @@ func resourceGarageBucketKeyCreate(ctx context.Context, d *schema.ResourceData, 
 	return resourceGarageBucketKeyRead(ctx, d, m)
 }
 
+// Garage can list a bucket solely because the key has a local alias for it.
+func bucketKeyGrants(buckets []garage.KeyInfoBucketResponse, bucketID string) (garage.ApiBucketKeyPerm, bool) {
+	for i := range buckets {
+		if buckets[i].GetId() == bucketID {
+			perms := buckets[i].GetPermissions()
+			return perms, perms.GetRead() || perms.GetWrite() || perms.GetOwner()
+		}
+	}
+	return garage.ApiBucketKeyPerm{}, false
+}
+
 func resourceGarageBucketKeyRead(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
 	client := m.(*GarageClient)
 	bucketID := d.Get("bucket_id").(string)
@@ -103,26 +113,20 @@ func resourceGarageBucketKeyRead(ctx context.Context, d *schema.ResourceData, m 
 		}
 	}()
 
-	// Find this bucket in the key's bucket list
-	for _, bucket := range key.GetBuckets() {
-		if bucket.GetId() == bucketID {
-			perms := bucket.GetPermissions()
-			if err := d.Set("read", perms.GetRead()); err != nil {
-				return diag.FromErr(err)
-			}
-			if err := d.Set("write", perms.GetWrite()); err != nil {
-				return diag.FromErr(err)
-			}
-			if err := d.Set("owner", perms.GetOwner()); err != nil {
-				return diag.FromErr(err)
-			}
-			return nil
+	if perms, ok := bucketKeyGrants(key.GetBuckets(), bucketID); ok {
+		if err := d.Set("read", perms.GetRead()); err != nil {
+			return diag.FromErr(err)
 		}
+		if err := d.Set("write", perms.GetWrite()); err != nil {
+			return diag.FromErr(err)
+		}
+		if err := d.Set("owner", perms.GetOwner()); err != nil {
+			return diag.FromErr(err)
+		}
+		return nil
 	}
 
-	// Garage lists a bucket on a key only while the key has a permission on it.
-	// A resource that sets no permission therefore has no entry in the list:
-	// the resource is gone only when the bucket itself is gone.
+	// An intentionally grant-free resource still exists while the bucket does.
 	if !d.Get("read").(bool) && !d.Get("write").(bool) && !d.Get("owner").(bool) {
 		_, resp, err := client.Client.BucketAPI.GetBucketInfo(client.WithAuth(ctx)).Id(bucketID).Execute()
 		if resp != nil && resp.Body != nil {
@@ -169,8 +173,7 @@ func resourceGarageBucketKeyImport(ctx context.Context, d *schema.ResourceData, 
 		return nil, fmt.Errorf("failed to read key %s: %w", keyID, garageAPIError(err))
 	}
 
-	hasBucket := func(b garage.KeyInfoBucketResponse) bool { return b.GetId() == bucketID }
-	if !slices.ContainsFunc(key.GetBuckets(), hasBucket) {
+	if _, ok := bucketKeyGrants(key.GetBuckets(), bucketID); !ok {
 		return nil, fmt.Errorf("key %q has no permissions on bucket %q", keyID, idOrAlias)
 	}
 

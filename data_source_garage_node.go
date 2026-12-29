@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"regexp"
 
+	garage "git.deuxfleurs.fr/garage-sdk/garage-admin-sdk-golang"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
@@ -85,40 +87,52 @@ func dataSourceGarageNodeRead(ctx context.Context, d *schema.ResourceData, m int
 		nodeID = id
 	}
 
-	status, resp, err := client.Client.ClusterAPI.GetClusterStatus(client.WithAuth(ctx)).Execute()
-	if err != nil {
+	// Project only the fields we use: the SDK rejects new status fields such as resyncQueueLen.
+	var status struct {
+		Nodes []struct {
+			ID            string                   `json:"id"`
+			Hostname      string                   `json:"hostname"`
+			Addr          string                   `json:"addr"`
+			GarageVersion string                   `json:"garageVersion"`
+			IsUp          *bool                    `json:"isUp"`
+			Draining      *bool                    `json:"draining"`
+			Role          *garage.NodeAssignedRole `json:"role"`
+		} `json:"nodes"`
+	}
+	if err := client.adminJSON(ctx, http.MethodGet, "GetClusterStatus", nil, &status); err != nil {
 		return diag.FromErr(fmt.Errorf("failed to get cluster status: %w", err))
 	}
-	defer func() {
-		if resp.Body != nil {
-			_ = resp.Body.Close()
-		}
-	}()
+	if status.Nodes == nil {
+		return diag.Errorf("failed to get cluster status: missing nodes")
+	}
 
-	for _, node := range status.GetNodes() {
-		if node.GetId() != nodeID {
+	for _, node := range status.Nodes {
+		if node.ID == "" || node.IsUp == nil || node.Draining == nil {
+			return diag.Errorf("failed to get cluster status: node requires id, isUp and draining")
+		}
+		if node.ID != nodeID {
 			continue
 		}
 
-		d.SetId(node.GetId())
-		if err := d.Set("hostname", node.GetHostname()); err != nil {
+		d.SetId(node.ID)
+		if err := d.Set("hostname", node.Hostname); err != nil {
 			return diag.FromErr(err)
 		}
-		if err := d.Set("address", node.GetAddr()); err != nil {
+		if err := d.Set("address", node.Addr); err != nil {
 			return diag.FromErr(err)
 		}
-		if err := d.Set("garage_version", node.GetGarageVersion()); err != nil {
+		if err := d.Set("garage_version", node.GarageVersion); err != nil {
 			return diag.FromErr(err)
 		}
-		if err := d.Set("is_up", node.GetIsUp()); err != nil {
+		if err := d.Set("is_up", *node.IsUp); err != nil {
 			return diag.FromErr(err)
 		}
-		if err := d.Set("draining", node.GetDraining()); err != nil {
+		if err := d.Set("draining", *node.Draining); err != nil {
 			return diag.FromErr(err)
 		}
 
 		zone, capacity, tags := "", "", []string{}
-		if role, ok := node.GetRoleOk(); ok && role != nil {
+		if role := node.Role; role != nil {
 			zone = role.GetZone()
 			if c, ok := role.GetCapacityOk(); ok && c != nil {
 				capacity = formatCapacityExact(*c)
@@ -143,24 +157,28 @@ func dataSourceGarageNodeRead(ctx context.Context, d *schema.ResourceData, m int
 
 // garageSelfNodeID returns the ID of the node that serves the admin API.
 func garageSelfNodeID(ctx context.Context, client *GarageClient) (string, error) {
-	info, resp, err := client.Client.NodeAPI.GetNodeInfo(client.WithAuth(ctx)).Node("self").Execute()
-	if err != nil {
+	var info struct {
+		Success map[string]struct {
+			NodeID string `json:"nodeId"`
+		} `json:"success"`
+		Error map[string]string `json:"error"`
+	}
+	if err := client.adminJSON(ctx, http.MethodGet, "GetNodeInfo?node=self", nil, &info); err != nil {
 		return "", fmt.Errorf("failed to get node info: %w", err)
 	}
-	defer func() {
-		if resp.Body != nil {
-			_ = resp.Body.Close()
+	if info.Success == nil || info.Error == nil {
+		return "", fmt.Errorf("failed to get node info: missing success or error map")
+	}
+	if len(info.Success) > 1 {
+		return "", fmt.Errorf("expected one node for \"self\", got %d", len(info.Success))
+	}
+	for _, node := range info.Success {
+		if node.NodeID == "" {
+			return "", fmt.Errorf("failed to get node info: missing nodeId")
 		}
-	}()
-
-	success := info.GetSuccess()
-	if len(success) > 1 {
-		return "", fmt.Errorf("expected one node for \"self\", got %d", len(success))
+		return node.NodeID, nil
 	}
-	for _, node := range success {
-		return node.GetNodeId(), nil
-	}
-	for id, msg := range info.GetError() {
+	for id, msg := range info.Error {
 		return "", fmt.Errorf("failed to get node info of %s: %s", id, msg)
 	}
 	return "", fmt.Errorf("failed to get node info: empty response")

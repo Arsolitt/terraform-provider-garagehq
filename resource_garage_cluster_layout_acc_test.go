@@ -51,21 +51,9 @@ func testAccLayoutPreCheck(t *testing.T) testAccLayoutRole {
 	}
 	testAccPreCheck(t)
 	client := testAccClient(t)
-	ctx := client.WithAuth(context.Background())
-
-	info, resp, err := client.Client.NodeAPI.GetNodeInfo(ctx).Node("self").Execute()
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
-	}
+	id, err := garageSelfNodeID(context.Background(), client)
 	if err != nil {
 		t.Fatalf("failed to get node info: %v", err)
-	}
-	var id string
-	for _, node := range info.GetSuccess() {
-		id = node.GetNodeId()
-	}
-	if id == "" {
-		t.Fatalf("failed to get the id of the node: %v", info.GetError())
 	}
 
 	layout := testAccGetLayout(t, client)
@@ -90,13 +78,8 @@ func testAccApplyLayout(t *testing.T, client *GarageClient, changes ...nodeRoleC
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := garage.NewApplyClusterLayoutRequest(layout.Version + 1)
-	_, resp, err := client.Client.ClusterLayoutAPI.ApplyClusterLayout(client.WithAuth(context.Background())).ApplyClusterLayoutRequest(*req).Execute()
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
-	}
-	if err != nil {
-		t.Fatalf("failed to apply cluster layout: %v", garageAPIError(err))
+	if err := applyClusterLayoutRaw(context.Background(), client, layout.Version+1); err != nil {
+		t.Fatalf("failed to apply cluster layout: %v", err)
 	}
 }
 

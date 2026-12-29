@@ -79,7 +79,7 @@ See the [Getting Started Guide](guides/getting-started.md) for a complete walkth
 
 ## Requirements
 
-- **Garage v2.x** - This provider uses Garage Admin API v2
+- **Garage v2.x** - This provider uses Garage Admin API v2. CI runs acceptance tests against Garage v2.6.0.
 - **Terraform >= 1.0**
 - **Go >= 1.24** (for building from source)
 
