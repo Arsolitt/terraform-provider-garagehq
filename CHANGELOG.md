@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.3.2](https://github.com/Arsolitt/terraform-provider-garagehq/compare/v1.3.1...v1.3.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **deps:** update golang.org/x/net to v0.64.0 ([2c3d643](https://github.com/Arsolitt/terraform-provider-garagehq/commit/2c3d6437f9a280e2ad8461e921b84f96ab5bccc2))
+* support Garage v2.6.0 admin API responses ([9336f14](https://github.com/Arsolitt/terraform-provider-garagehq/commit/9336f1485b1144cae4c9d95fb852c74134187cb3))
+
 ## [1.3.1](https://github.com/Arsolitt/terraform-provider-garagehq/compare/v1.3.0...v1.3.1) (2026-11-06)
 
 
